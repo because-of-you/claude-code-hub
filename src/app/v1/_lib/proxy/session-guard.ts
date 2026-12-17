@@ -14,6 +14,7 @@ import {
   fingerprintsDeepestFirst,
   fingerprintTip,
 } from "./affinity/fingerprint";
+import { snapshotBody } from "./routing-core";
 import type { ProxySession } from "./session";
 
 const CLIENT_HEADER_SNAPSHOT_BLOCKLIST = [
@@ -93,9 +94,11 @@ export class ProxySessionGuard {
       const persistSessionRequestArtifacts =
         session.shouldPersistSessionDebugArtifacts() &&
         session.shouldPersistSessionRequestArtifacts();
-      let requestMessageBeforeProxyMutations = session.request.message as Record<string, unknown>;
+      const artifact = session.request.coreBody?.artifact;
+      let requestMessageBeforeProxyMutations = artifact ?? session.request.message;
       if (
         persistSessionRequestArtifacts &&
+        !artifact &&
         session.request.message &&
         typeof session.request.message === "object"
       ) {
@@ -107,7 +110,11 @@ export class ProxySessionGuard {
           requestMessageBeforeProxyMutations = session.request.message as Record<string, unknown>;
         }
       }
-      const originalMessages = persistSessionRequestArtifacts ? session.getMessages() : undefined;
+      const originalMessages = persistSessionRequestArtifacts
+        ? artifact
+          ? (artifact.messages ?? artifact.input)
+          : session.getMessages()
+        : undefined;
 
       // Codex Session ID 补全：在提取 clientSessionId 之前触发，避免落入不稳定的降级方案
       const codexCompletionEnabled = systemSettings.enableCodexSessionIdCompletion ?? true;
@@ -128,6 +135,9 @@ export class ProxySessionGuard {
           keyId,
           headers: session.headers,
           requestBody: requestMessage,
+          ...(session.request.coreBody
+            ? { initialTextHash: session.request.coreBody.codexHash }
+            : {}),
           userAgent: session.userAgent,
           wsSessionId,
         });
@@ -163,7 +173,14 @@ export class ProxySessionGuard {
       const messages = session.getMessages();
 
       // 3. 获取或创建 session_id
-      const sessionId = await SessionManager.getOrCreateSessionId(keyId, messages, clientSessionId);
+      const sessionId = session.request.coreBody
+        ? await SessionManager.getOrCreateSessionId(
+            keyId,
+            messages,
+            clientSessionId,
+            session.request.coreBody.messagesHash
+          )
+        : await SessionManager.getOrCreateSessionId(keyId, messages, clientSessionId);
 
       // 4. 设置到 session 对象
       session.setSessionId(sessionId, {
@@ -181,11 +198,13 @@ export class ProxySessionGuard {
         systemSettings.affinityIgnoreClientSessionId &&
         session.getEndpointPolicy().kind === "default"
       ) {
-        const chain = computeFingerprintChain(
-          session.request.message as Record<string, unknown>,
-          session.originalFormat,
-          getEnvConfig().PREFIX_AFFINITY_WINDOW
-        );
+        const chain = session.request.coreBody
+          ? session.request.coreBody.fingerprint
+          : computeFingerprintChain(
+              session.request.message as Record<string, unknown>,
+              session.originalFormat,
+              getEnvConfig().PREFIX_AFFINITY_WINDOW
+            );
         if (chain) {
           session.affinity = {
             scopeTag: buildScopeTag(
@@ -265,7 +284,7 @@ export class ProxySessionGuard {
         if (persistSessionRequestArtifacts) {
           void SessionManager.storeSessionRequestBody(
             session.sessionId,
-            session.request.message,
+            snapshotBody(session.request.coreBody, session.request.message),
             requestSequence
           ).catch((err) => {
             logger.error("[ProxySessionGuard] Failed to store session request body:", err);
@@ -292,10 +311,10 @@ export class ProxySessionGuard {
         });
 
         // 可选：存储 messages（受环境变量控制，按请求序号独立存储）
-        if (persistSessionRequestArtifacts && messages !== undefined) {
+        if (persistSessionRequestArtifacts && originalMessages !== undefined) {
           void SessionManager.storeSessionMessages(
             session.sessionId,
-            messages,
+            originalMessages,
             requestSequence
           ).catch((err) => {
             logger.error("[ProxySessionGuard] Failed to store session messages:", err);

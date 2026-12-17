@@ -1169,6 +1169,9 @@ async function main() {
     process.env[INTERNAL_SECRET_ENV] = randomUUID();
   }
 
+  // Next installs an upgrade listener on the first request's server unless
+  // given an explicit HTTP server. Keep it off the Responses WebSocket:
+  // closing an unrecognized upgrade would interrupt an already accepted turn.
   const internalServer = http.createServer();
   const app = nextFactory({ dev, hostname, port, httpServer: internalServer });
   const handler = app.getRequestHandler();
@@ -1241,7 +1244,13 @@ async function main() {
   }
 
   try {
-    await listenServer(server, { port, host: hostname });
+    const controlSocket = process.env.CCH_CONTROL_SOCKET;
+    // On Linux an AF_UNIX connect fails immediately when the accept queue
+    // fills. Match Go's listener backlog on a cold burst of control requests.
+    await listenServer(
+      server,
+      controlSocket ? { path: controlSocket, backlog: 4096 } : { port, host: hostname }
+    );
   } catch (error) {
     internalServer.close();
     throw error;
@@ -1250,7 +1259,8 @@ async function main() {
   registerOrchestratedShutdown(server, wss, [internalServer]);
   log("info", "server_listening", {
     hostname,
-    port,
+    port: process.env.CCH_CONTROL_SOCKET ? null : port,
+    privateSocket: Boolean(process.env.CCH_CONTROL_SOCKET),
     internalTunnelHost: internalHttpTarget.hostname,
     internalTunnelPort: internalHttpTarget.port,
     wsEnabled: !!WebSocketServer,
